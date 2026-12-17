@@ -12,14 +12,21 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: sync-legal-documents
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
       pull-requests: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
 
       - name: Check out Cratis Studio's legal documents
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -36,10 +43,11 @@ jobs:
       - name: Regenerate the legal pages
         run: node scripts/build-legal-pages.mjs studio/Legal
 
-      - name: Open a pull request when they changed
+      - name: Open or update the sync pull request
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           rm -rf studio
           if git diff --quiet -- terms-and-conditions.html privacy-policy.html; then
             echo "The legal pages match Cratis Studio's documents."
@@ -47,13 +55,67 @@ jobs:
           fi
           version=$(grep -o 'Version [^·<]*' terms-and-conditions.html | head -1 | sed 's/Version //; s/ *$//')
           branch="legal/sync-$version"
+          bot_email='41898282+github-actions[bot]@users.noreply.github.com'
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B "$branch"
+          git config user.email "$bot_email"
+          base=$(git rev-parse HEAD)
+          generated="${RUNNER_TEMP:-$(mktemp -d)}/legal-pages"
+          mkdir -p "$generated"
+          cp terms-and-conditions.html privacy-policy.html "$generated/"
+
+          report() {
+            printf '::%s::%s\n' "$1" "$2"
+            printf '%s\n' "$2" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          }
+
+          open_pr=$(gh pr list --head "$branch" --state open --json number,isCrossRepository --jq 'map(select(.isCrossRepository | not))[0].number // empty')
+          remote_sha=$(git rev-parse --verify --quiet "refs/remotes/origin/$branch" || true)
+          foreign=
+          if [[ -n "$remote_sha" ]]; then
+            authors=$(git log --format=%ae "$base..$remote_sha")
+            foreign=$(grep -vxF "$bot_email" <<< "$authors" || true)
+          fi
+
+          if [[ -n "$open_pr" ]]; then
+            if [[ -z "$remote_sha" ]]; then
+              report error "PR #$open_pr heads $branch but the branch is not in this repository"
+              exit 1
+            fi
+            if [[ -n "$foreign" ]]; then
+              report notice "Sync pull request #$open_pr has commits not made by the sync; waiting for it to be merged or closed."
+              exit 0
+            fi
+            git checkout --force -B "$branch" "$remote_sha"
+            cp "$generated"/*.html .
+            if git diff --quiet -- terms-and-conditions.html privacy-policy.html; then
+              report notice "Sync pull request #$open_pr is already up to date."
+              exit 0
+            fi
+          elif [[ -n "$foreign" ]]; then
+            report error "Branch $branch has commits not made by the sync and no open pull request; open a PR for it or delete it."
+            exit 1
+          else
+            git checkout -B "$branch"
+          fi
+
           git add terms-and-conditions.html privacy-policy.html
           git commit -m "Update the legal pages to version $version"
-          git push --force origin "$branch"
-          gh pr view "$branch" >/dev/null 2>&1 || gh pr create \
+          if [[ -n "$open_pr" ]]; then
+            if ! git push origin "HEAD:refs/heads/$branch"; then
+              report error "Could not update sync pull request #$open_pr without a force-push."
+              exit 1
+            fi
+            report notice "Updated #$open_pr."
+            exit 0
+          fi
+
+          if [[ -n "$remote_sha" ]]; then
+            git push --force-with-lease="refs/heads/$branch:$remote_sha" origin "$branch"
+          else
+            git push origin "$branch"
+          fi
+          gh pr create \
             --title "Update the legal pages to version $version" \
             --body "Regenerated from Cratis/Studio \`Legal/\`. Merge once version $version is published to the lobby." \
             --head "$branch"
+          report notice "Opened a sync pull request for $branch."

@@ -72,7 +72,7 @@ jobs:
           remote_sha=$(git rev-parse --verify --quiet "refs/remotes/origin/$branch" || true)
           foreign=
           if [[ -n "$remote_sha" ]]; then
-            authors=$(git log --format=%ae "$base..$remote_sha")
+            authors=$(git log --format='%ae%n%ce' "$base..$remote_sha")
             foreign=$(grep -vxF "$bot_email" <<< "$authors" || true)
           fi
 

@@ -1,3 +1,5 @@
+First, read the shared rules at `.cratis/ai/rules/general.md` from the repository root.
+
 # cratis.studio — project context
 
 The Studio landing page. Static-site profile: the Studio landing page, not a
